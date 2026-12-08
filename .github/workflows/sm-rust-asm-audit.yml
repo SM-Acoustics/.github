@@ -1,0 +1,101 @@
+# SPDX-FileCopyrightText: 2026 Salatiel Mangabeira Barbosa (SM Acoustics)
+# SPDX-License-Identifier: MPL-2.0
+
+name: SM-ENG-006 Multi-ISA Assembly & EFT Audit
+
+on:
+  workflow_call:
+    inputs:
+      x86_features:
+        description: "Features to emit & audit on x86_64 (-C target-cpu=x86-64-v3)"
+        type: string
+        default: ""
+      check_eft:
+        description: "Verify Double64 EFT (quick_two_sum/two_sum) non-collapse on x86_64"
+        type: boolean
+        default: false
+      riscv_fpu_less_features:
+        description: "Features to emit & audit on riscv32imac (forbid soft-float + stack <= max_stack)"
+        type: string
+        default: ""
+      max_stack_bytes:
+        description: "Maximum allowed stack frame in bytes for embedded audit"
+        type: number
+        default: 512
+
+jobs:
+  asm-audit-x86:
+    if: inputs.x86_features != ''
+    name: Assembly Audit (x86_64 AVX2+FMA)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: SM-Acoustics/.github
+          path: .sm-org-tools
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Self-test check-asm.py
+        run: python3 .sm-org-tools/scripts/check-asm.py --self-test
+
+      - name: Emit x86_64 AVX2+FMA assembly & audit
+        run: |
+          set -e
+          mkdir -p target/sm-audit
+          RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc --lib --release --no-default-features --features "${{ inputs.x86_features }}" -- --emit=asm
+          ASM_FILE=$(ls -t target/release/deps/*.s | head -n 1)
+          EXTRA_ARGS=""
+          if [ "${{ inputs.check_eft }}" = "true" ]; then
+            EXTRA_ARGS="--check-eft"
+          fi
+          python3 .sm-org-tools/scripts/check-asm.py \
+            --asm "$ASM_FILE" \
+            --arch x86_64 \
+            $EXTRA_ARGS \
+            --json-out target/sm-audit/asm_audit_x86_64.json
+
+      - name: Upload x86_64 assembly audit artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: asm-audit-x86_64
+          path: target/sm-audit/asm_audit_x86_64.json
+
+  asm-audit-riscv:
+    if: inputs.riscv_fpu_less_features != ''
+    name: Assembly Audit (riscv32imac FPU-less)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: SM-Acoustics/.github
+          path: .sm-org-tools
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: riscv32imac-unknown-none-elf
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Emit riscv32imac assembly & audit FPU-less + stack
+        run: |
+          set -e
+          mkdir -p target/sm-audit
+          cargo rustc --lib --release --target riscv32imac-unknown-none-elf --no-default-features --features "${{ inputs.riscv_fpu_less_features }}" -- --emit=asm
+          ASM_FILE=$(ls -t target/riscv32imac-unknown-none-elf/release/deps/*.s | head -n 1)
+          python3 .sm-org-tools/scripts/check-asm.py \
+            --asm "$ASM_FILE" \
+            --arch riscv \
+            --forbid-softfloat \
+            --max-stack ${{ inputs.max_stack_bytes }} \
+            --json-out target/sm-audit/asm_audit_riscv32imac.json
+
+      - name: Upload riscv32imac assembly audit artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: asm-audit-riscv32imac
+          path: target/sm-audit/asm_audit_riscv32imac.json
