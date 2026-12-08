@@ -184,6 +184,9 @@ def audit_asm(
                 if cnt < 6:
                     errors.append(f"EFT collapse suspected in {name}: only {cnt} FP add/sub ops (expected >= 6)")
 
+    if check_eft and not eft_checked:
+        warnings.append("--check-eft found no quick_two_sum/two_sum symbol (inlined): EFT not verified")
+
     return {
         "arch": arch,
         "functions_scanned": len(funcs),
@@ -222,14 +225,23 @@ def self_test() -> int:
     r5 = audit_asm(eft_collapsed, "x86_64", check_eft=True)
     assert r5["status"] == "FAIL", r5
 
-    print("check-asm.py --self-test: OK (5/5 multi-ISA & EFT cases passed)")
+    # 6. Several codegen-unit files audited as one unit keep every function
+    r6 = audit_asm("\n".join([rv_ok, rv_bad]), "riscv", forbid_softfloat=True)
+    assert r6["status"] == "FAIL" and r6["functions_scanned"] == 2, r6
+
+    print("check-asm.py --self-test: OK (6/6 multi-ISA & EFT cases passed)")
     return 0
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="SM-ENG-006 Multi-ISA Assembly & EFT Auditor")
     ap.add_argument("--self-test", action="store_true")
-    ap.add_argument("--asm", type=Path, help="Path to emitted .s assembly file")
+    ap.add_argument(
+        "--asm",
+        type=Path,
+        nargs="+",
+        help="Emitted .s file(s); several files (codegen-units > 1) are audited as one unit",
+    )
     ap.add_argument("--arch", choices=["x86_64", "aarch64", "riscv", "thumb"], default="x86_64")
     ap.add_argument("--forbid-softfloat", action="store_true")
     ap.add_argument("--max-stack", type=int, default=None)
@@ -242,9 +254,13 @@ def main() -> int:
         return self_test()
     if not args.asm:
         ap.error("--asm is required unless --self-test is given")
+    # Path("") becomes "." and is truthy, so an empty shell glob must be rejected explicitly.
+    bad = [str(p) for p in args.asm if not str(p).strip() or not p.is_file()]
+    if bad:
+        ap.error(f"--asm must name existing .s files, got: {bad}")
 
     report = audit_asm(
-        args.asm.read_text(encoding="utf-8", errors="replace"),
+        "\n".join(p.read_text(encoding="utf-8", errors="replace") for p in args.asm),
         arch=args.arch,
         forbid_softfloat=args.forbid_softfloat,
         max_stack=args.max_stack,
