@@ -34,18 +34,29 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Debug test suite (overflow-checks=on)
+      - name: Debug test suite (overflow-checks=on) & record evidence
         shell: bash
         run: |
           set -e
+          mkdir -p target/sm-audit
+          {
+            echo "commit: $(git rev-parse HEAD)"
+            echo "os: ${{ matrix.os }}"
+            rustc -Vv
+          } > target/sm-audit/test_evidence_${{ matrix.os }}.txt
           python3 - << 'EOF'
           import json, shlex, subprocess
           sets = json.loads('''${{ inputs.test_feature_sets }}''')
-          for flags in sets:
-              cmd = ["cargo", "test"] + shlex.split(flags)
-              print("::group::" + " ".join(cmd), flush=True)
-              subprocess.check_call(cmd)
-              print("::endgroup::", flush=True)
+          log_path = "target/sm-audit/test_evidence_${{ matrix.os }}.txt"
+          with open(log_path, "a", encoding="utf-8") as log:
+              for flags in sets:
+                  cmd = ["cargo", "test"] + shlex.split(flags)
+                  print("::group::" + " ".join(cmd), flush=True)
+                  log.write("\n$ " + " ".join(cmd) + "\n")
+                  out = subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True)
+                  print(out, flush=True)
+                  log.write(out)
+                  print("::endgroup::", flush=True)
           EOF
 
       - name: Release test suite with overflow-checks=on
@@ -57,3 +68,10 @@ jobs:
       - name: Zero-allocation real-time harness
         if: inputs.no_alloc_test_name != ''
         run: cargo test --release --all-features --test ${{ inputs.no_alloc_test_name }}
+
+      - name: Upload CI verification evidence artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-evidence-${{ matrix.os }}
+          path: target/sm-audit/test_evidence_${{ matrix.os }}.txt
