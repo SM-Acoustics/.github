@@ -9,7 +9,7 @@ on:
       msrv:
         description: "Minimum Supported Rust Version"
         type: string
-        default: "1.89.0"
+        default: "1.93.0"
       feature_sets:
         description: "JSON array of feature strings to clippy-check under --no-default-features"
         type: string
