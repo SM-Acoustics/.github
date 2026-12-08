@@ -41,6 +41,14 @@ PANIC_EDGE_RE = re.compile(
     r"|slice_end_index_len_fail|slice_start_index_len_fail|unwrap_failed|expect_failed)"
 )
 
+# fearless_simd's `dispatch!` keeps `unreachable!("this SIMD level was pruned from dispatch")` arms
+# for levels below the target baseline; `Level::__dispatch_target` never yields them (fearless_simd
+# 1.3.0 macros.rs/lib.rs), so a `panic_fmt` call fed that message is dead by construction.
+PRUNED_DISPATCH_RE = re.compile(
+    r'^([.\w$]+):[ \t]*\n[ \t]*\.asci[iz][ \t]+"[^"\n]*this SIMD level was pruned from dispatch', re.M
+)
+PANIC_FMT_RE = re.compile(r"panicking\d*panic_fmt|panicking::panic_fmt")
+
 DEFAULT_HOT_RE = re.compile(
     r"(stage_radix|stage_r[2345]|radix4_pass|bfp_stage|butterfly|untangle|tangle"
     r"|gauss_3mul|exec_bluestein|apply_window_|dot_product_"
@@ -159,6 +167,20 @@ def count_spills(arch: str, lines: list[str]) -> int:
     return 0
 
 
+def live_panic_edges(lines: list[str], pruned_labels: set[str]) -> tuple[int, int]:
+    """Returns (live, exempt) panic-edge lines; exempt = panic_fmt fed fearless_simd's pruned-level message."""
+    live = exempt = 0
+    for i, ln in enumerate(lines):
+        if not PANIC_EDGE_RE.search(ln):
+            continue
+        window = " ".join(lines[max(0, i - 6) : i])
+        if PANIC_FMT_RE.search(ln) and any(label in window for label in pruned_labels):
+            exempt += 1
+        else:
+            live += 1
+    return live, exempt
+
+
 def audit_asm(
     asm_text: str,
     arch: str,
@@ -187,6 +209,8 @@ def audit_asm(
     spill_counts: dict[str, int] = {}
     fma_counts: dict[str, int] = {}
     vec_fneg_counts: dict[str, int] = {}
+    exempt_dispatch: dict[str, int] = {}
+    pruned_labels = set(PRUNED_DISPATCH_RE.findall(asm_text))
 
     for name, lines in funcs:
         body = "\n".join(lines)
@@ -198,8 +222,11 @@ def audit_asm(
 
         if hot_regex.search(name):
             hot_audited += 1
-            if PANIC_EDGE_RE.search(body):
+            live, exempt = live_panic_edges(lines, pruned_labels)
+            if live:
                 errors.append(f"panic/bounds-check edge in hot kernel {name}")
+            if exempt:
+                exempt_dispatch[name] = exempt
             spills = count_spills(arch, lines)
             if spills > 0:
                 spill_counts[name] = spills
@@ -247,6 +274,7 @@ def audit_asm(
         "hot_spill_counts": spill_counts,
         "hot_fma_counts": fma_counts,
         "hot_vec_fneg_counts": vec_fneg_counts,
+        "hot_exempt_pruned_dispatch_panics": exempt_dispatch,
         "warnings": warnings,
         "errors": errors,
         "status": "PASS" if not errors else "FAIL",
@@ -353,6 +381,24 @@ def self_test() -> int:
     r = audit_asm(neon_fneg, "aarch64")
     check(r["status"] == "PASS" and r["warnings"] and r["hot_vec_fneg_counts"]["butterfly_neon"] == 1, r)
     r = audit_asm(neon_fneg, "aarch64", forbid_vec_fneg=True)
+    check(r["status"] == "FAIL", r)
+
+    # 11. fearless_simd's pruned-dispatch unreachable!() is dead by construction; any other panic is not
+    msg = '.Lanon.ab.35:\n\t.ascii\t"internal error: entered unreachable code: this SIMD level was pruned from dispatch"\n'
+    other = '.Lanon.ab.36:\n\t.ascii\t"index out of range"\n'
+    x86_disp = fn_asm("apply_window_f32_with", "vmulss (%rdi), %xmm0, %xmm0", "leaq .Lanon.ab.35(%rip), %rdi",
+                      "movl $82, %esi", "callq *_RNvNtCs1_4core9panicking9panic_fmt@GOTPCREL(%rip)")
+    r = audit_asm(msg + x86_disp, "x86_64")
+    check(r["status"] == "PASS" and r["hot_exempt_pruned_dispatch_panics"]["apply_window_f32_with"] == 1, r)
+    r = audit_asm(other + x86_disp.replace(".Lanon.ab.35", ".Lanon.ab.36"), "x86_64")
+    check(r["status"] == "FAIL", r)
+    a64_disp = fn_asm("apply_window_f32_with", "adrp x0, .Lanon.ab.35", "add x0, x0, :lo12:.Lanon.ab.35",
+                      "mov w1, #82", "bl _RNvNtCs1_4core9panicking9panic_fmt")
+    r = audit_asm(msg + a64_disp, "aarch64")
+    check(r["status"] == "PASS" and r["hot_exempt_pruned_dispatch_panics"], r)
+    # the exemption is per call: a bounds check next to an exempt arm still fails
+    r = audit_asm(msg + a64_disp.replace("  bl _RNvNtCs1_4core9panicking9panic_fmt\n",
+                                         "  bl _RNvNtCs1_4core9panicking9panic_fmt\n  bl panic_bounds_check\n"), "aarch64")
     check(r["status"] == "FAIL", r)
 
     print(f"check-asm.py --self-test: OK ({cases}/{cases} multi-ISA, hot-kernel & EFT cases passed)")
