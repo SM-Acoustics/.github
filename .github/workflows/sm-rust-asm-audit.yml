@@ -43,16 +43,24 @@ jobs:
 
       - name: Emit x86_64 AVX2+FMA assembly & audit
         run: |
-          set -e
+          set -euo pipefail
           mkdir -p target/sm-audit
+          # Cargo's build-dir layout puts --emit=asm output under build/<pkg>/<hash>/out, not deps/,
+          # and codegen-units > 1 yields several .s files: drop stale ones, then audit all of them.
+          find target -type f -name '*.s' -delete
           RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc --lib --release --no-default-features --features "${{ inputs.x86_features }}" -- --emit=asm
-          ASM_FILE=$(ls -t target/release/deps/*.s | head -n 1)
+          mapfile -t ASM_FILES < <(find target/release -type f -name '*.s' | sort)
+          if [ "${#ASM_FILES[@]}" -eq 0 ]; then
+            echo "::error::cargo rustc --emit=asm produced no .s file under target/release"
+            exit 1
+          fi
+          printf 'auditing %s\n' "${ASM_FILES[@]}"
           EXTRA_ARGS=""
           if [ "${{ inputs.check_eft }}" = "true" ]; then
             EXTRA_ARGS="--check-eft"
           fi
           python3 .sm-org-tools/scripts/check-asm.py \
-            --asm "$ASM_FILE" \
+            --asm "${ASM_FILES[@]}" \
             --arch x86_64 \
             $EXTRA_ARGS \
             --json-out target/sm-audit/asm_audit_x86_64.json
@@ -82,12 +90,18 @@ jobs:
 
       - name: Emit riscv32imac assembly & audit FPU-less + stack
         run: |
-          set -e
+          set -euo pipefail
           mkdir -p target/sm-audit
+          find target -type f -name '*.s' -delete
           cargo rustc --lib --release --target riscv32imac-unknown-none-elf --no-default-features --features "${{ inputs.riscv_fpu_less_features }}" -- --emit=asm
-          ASM_FILE=$(ls -t target/riscv32imac-unknown-none-elf/release/deps/*.s | head -n 1)
+          mapfile -t ASM_FILES < <(find target/riscv32imac-unknown-none-elf/release -type f -name '*.s' | sort)
+          if [ "${#ASM_FILES[@]}" -eq 0 ]; then
+            echo "::error::cargo rustc --emit=asm produced no .s file under target/riscv32imac-unknown-none-elf/release"
+            exit 1
+          fi
+          printf 'auditing %s\n' "${ASM_FILES[@]}"
           python3 .sm-org-tools/scripts/check-asm.py \
-            --asm "$ASM_FILE" \
+            --asm "${ASM_FILES[@]}" \
             --arch riscv \
             --forbid-softfloat \
             --max-stack ${{ inputs.max_stack_bytes }} \

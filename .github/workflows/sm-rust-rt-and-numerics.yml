@@ -45,18 +45,29 @@ jobs:
             rustc -Vv
           } > target/sm-audit/test_evidence_${{ matrix.os }}.txt
           python3 - << 'EOF'
-          import json, shlex, subprocess
+          import json, shlex, subprocess, sys
           sets = json.loads('''${{ inputs.test_feature_sets }}''')
           log_path = "target/sm-audit/test_evidence_${{ matrix.os }}.txt"
+          failed = []
           with open(log_path, "a", encoding="utf-8") as log:
               for flags in sets:
                   cmd = ["cargo", "test"] + shlex.split(flags)
                   print("::group::" + " ".join(cmd), flush=True)
                   log.write("\n$ " + " ".join(cmd) + "\n")
-                  out = subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True)
-                  print(out, flush=True)
-                  log.write(out)
+                  # Stream every line so a crashing test binary still leaves its name in the log.
+                  proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                          text=True, encoding="utf-8", errors="replace")
+                  for line in proc.stdout:
+                      sys.stdout.write(line)
+                      log.write(line)
+                  rc = proc.wait()
                   print("::endgroup::", flush=True)
+                  if rc != 0:
+                      msg = f"{' '.join(cmd)} exited with {rc} (0x{rc & 0xFFFFFFFF:08X})"
+                      log.write(msg + "\n")
+                      print("::error::" + msg, flush=True)
+                      failed.append(msg)
+          sys.exit(1 if failed else 0)
           EOF
 
       - name: Release test suite with overflow-checks=on
