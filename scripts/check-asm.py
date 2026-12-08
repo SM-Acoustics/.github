@@ -258,11 +258,13 @@ def audit_asm(
                             f"EFT collapse suspected in {name}: only {cnt} FP add/sub ops (expected >= {need})"
                         )
 
-    if check_eft and not eft_checked:
-        errors.append(
-            "--check-eft found no quick_two_sum/two_sum symbol (inlined): EFT not verified; "
-            "build with RUSTFLAGS='--cfg sm_asm_audit'"
-        )
+    if check_eft:
+        for eft_re, label in ((EFT_QUICK_RE, "quick_two_sum"), (EFT_TWO_RE, "two_sum")):
+            if not any(eft_re.search(name) for name in eft_checked):
+                errors.append(
+                    f"--check-eft found no {label} symbol (inlined?): EFT not verified; "
+                    "build with RUSTFLAGS='--cfg sm_asm_audit'"
+                )
 
     return {
         "arch": arch,
@@ -316,14 +318,22 @@ def self_test() -> int:
     two_v0 = "_RNvNtNtCs1_10rtcore_dsp8double643eft7two_sum"
     eft_ok = fn_asm(quick_legacy, "vaddsd %xmm1, %xmm0, %xmm2", "vsubsd %xmm0, %xmm2, %xmm0",
                     "vsubsd %xmm0, %xmm1, %xmm1")
-    r = audit_asm(eft_ok, "x86_64", check_eft=True)
+    two_legacy = "_ZN10rtcore_dsp8double643eft7two_sum17h0123456789abcdefE"
+    two_x86 = fn_asm(two_legacy, *(["vaddsd %xmm1, %xmm0, %xmm2"] + ["vsubsd %xmm0, %xmm2, %xmm3"] * 4
+                                   + ["vaddsd %xmm0, %xmm1, %xmm1"]))
+    r = audit_asm(eft_ok + two_x86, "x86_64", check_eft=True)
     check(r["status"] == "PASS" and r["eft_fp_addsub_counts"][quick_legacy] == 3, r)
+    quick_v0 = "_RNvNtNtCs1_10rtcore_dsp8double643eft13quick_two_sum"
+    quick_a64 = fn_asm(quick_v0, "fadd d2, d0, d1", "fsub d0, d2, d0", "fsub d1, d1, d0")
     two_ok = fn_asm(two_v0, "fadd d2, d0, d1", "fsub d3, d2, d0", "fsub d4, d2, d3", "fsub d1, d1, d3",
                     "fsub d0, d0, d4", "fadd d1, d1, d0")
-    r = audit_asm(two_ok, "aarch64", check_eft=True)
+    r = audit_asm(quick_a64 + two_ok, "aarch64", check_eft=True)
     check(r["status"] == "PASS" and r["eft_fp_addsub_counts"][two_v0] == 6, r)
-    r = audit_asm(fn_asm(quick_legacy, "vaddsd %xmm1, %xmm0, %xmm2"), "x86_64", check_eft=True)
+    r = audit_asm(fn_asm(quick_legacy, "vaddsd %xmm1, %xmm0, %xmm2") + two_x86, "x86_64", check_eft=True)
     check(r["status"] == "FAIL", r)
+    # one EFT kept out of line is not enough: the other one was never inspected
+    r = audit_asm(two_ok, "aarch64", check_eft=True)
+    check(r["status"] == "FAIL" and len(r["errors"]) == 1 and "quick_two_sum" in r["errors"][0], r)
 
     # 5. --check-eft with no EFT symbol (inlined) is an error, never a vacuous PASS
     r = audit_asm(rv_ok, "riscv", check_eft=True)
