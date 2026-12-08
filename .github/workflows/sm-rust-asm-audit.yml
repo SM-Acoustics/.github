@@ -10,18 +10,63 @@ on:
         description: "Features to emit & audit on x86_64 (-C target-cpu=x86-64-v3)"
         type: string
         default: ""
+      x86_v4_features:
+        description: "Features to emit & audit on x86_64 (-C target-cpu=x86-64-v4, AVX-512)"
+        type: string
+        default: ""
+      aarch64_features:
+        description: "Features to emit & audit natively on aarch64 (ubuntu-24.04-arm, NEON)"
+        type: string
+        default: ""
       check_eft:
-        description: "Verify Double64 EFT (quick_two_sum/two_sum) non-collapse on x86_64"
+        description: "Verify Double64 EFT (quick_two_sum/two_sum) non-collapse on x86_64 and aarch64; needs extra_rustflags '--cfg sm_asm_audit'"
         type: boolean
         default: false
       riscv_fpu_less_features:
         description: "Features to emit & audit on riscv32imac (forbid soft-float + stack <= max_stack)"
         type: string
         default: ""
+      thumb_fpu_less_features:
+        description: "Features to emit & audit on thumbv6m-none-eabi (forbid soft-float + stack <= max_stack)"
+        type: string
+        default: ""
       max_stack_bytes:
         description: "Maximum allowed stack frame in bytes for embedded audit"
         type: number
         default: 512
+      hot_regex:
+        description: "Override check-asm.py's hot-kernel symbol regex (empty keeps the default)"
+        type: string
+        default: ""
+      forbid_spills:
+        description: "Fail on stack spills in hot kernels (x86_64 and aarch64); otherwise they are warnings"
+        type: boolean
+        default: false
+      forbid_vperm2f128:
+        description: "Fail on vperm2f128 in x86_64 hot kernels"
+        type: boolean
+        default: false
+      require_fma:
+        description: "Fail when an x86_64 SIMD hot kernel has no FMA instruction"
+        type: boolean
+        default: false
+      forbid_vec_fneg:
+        description: "Fail on vector fneg in aarch64 hot kernels (use (-a).mul_add, i.e. fmls)"
+        type: boolean
+        default: false
+      extra_rustflags:
+        description: "Extra RUSTFLAGS for the x86_64 and aarch64 audits (e.g. --cfg sm_asm_audit)"
+        type: string
+        default: ""
+
+env:
+  HOT_REGEX: ${{ inputs.hot_regex }}
+  CHECK_EFT: ${{ inputs.check_eft }}
+  FORBID_SPILLS: ${{ inputs.forbid_spills }}
+  FORBID_VPERM2F128: ${{ inputs.forbid_vperm2f128 }}
+  REQUIRE_FMA: ${{ inputs.require_fma }}
+  FORBID_VEC_FNEG: ${{ inputs.forbid_vec_fneg }}
+  EXTRA_RUSTFLAGS: ${{ inputs.extra_rustflags }}
 
 jobs:
   asm-audit-x86:
@@ -42,27 +87,31 @@ jobs:
         run: python3 .sm-org-tools/scripts/check-asm.py --self-test
 
       - name: Emit x86_64 AVX2+FMA assembly & audit
+        env:
+          FEATURES: ${{ inputs.x86_features }}
         run: |
           set -euo pipefail
           mkdir -p target/sm-audit
           # Cargo's build-dir layout puts --emit=asm output under build/<pkg>/<hash>/out, not deps/,
           # and codegen-units > 1 yields several .s files: drop stale ones, then audit all of them.
           find target -type f -name '*.s' -delete
-          RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc --lib --release --no-default-features --features "${{ inputs.x86_features }}" -- --emit=asm
+          RUSTFLAGS="-C target-cpu=x86-64-v3 ${EXTRA_RUSTFLAGS}" cargo rustc --lib --release --no-default-features --features "$FEATURES" -- --emit=asm
           mapfile -t ASM_FILES < <(find target/release -type f -name '*.s' | sort)
           if [ "${#ASM_FILES[@]}" -eq 0 ]; then
             echo "::error::cargo rustc --emit=asm produced no .s file under target/release"
             exit 1
           fi
           printf 'auditing %s\n' "${ASM_FILES[@]}"
-          EXTRA_ARGS=""
-          if [ "${{ inputs.check_eft }}" = "true" ]; then
-            EXTRA_ARGS="--check-eft"
-          fi
+          ARGS=()
+          if [ "$CHECK_EFT" = "true" ]; then ARGS+=(--check-eft); fi
+          if [ "$FORBID_SPILLS" = "true" ]; then ARGS+=(--forbid-spills); fi
+          if [ "$FORBID_VPERM2F128" = "true" ]; then ARGS+=(--forbid-vperm2f128); fi
+          if [ "$REQUIRE_FMA" = "true" ]; then ARGS+=(--require-fma); fi
+          if [ -n "$HOT_REGEX" ]; then ARGS+=(--hot-regex "$HOT_REGEX"); fi
           python3 .sm-org-tools/scripts/check-asm.py \
             --asm "${ASM_FILES[@]}" \
             --arch x86_64 \
-            $EXTRA_ARGS \
+            "${ARGS[@]}" \
             --json-out target/sm-audit/asm_audit_x86_64.json
 
       - name: Upload x86_64 assembly audit artifact
@@ -71,6 +120,106 @@ jobs:
         with:
           name: asm-audit-x86_64
           path: target/sm-audit/asm_audit_x86_64.json
+
+  asm-audit-x86-v4:
+    if: inputs.x86_v4_features != ''
+    name: Assembly Audit (x86_64-v4 AVX-512)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: SM-Acoustics/.github
+          path: .sm-org-tools
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Self-test check-asm.py
+        run: python3 .sm-org-tools/scripts/check-asm.py --self-test
+
+      - name: Emit x86_64-v4 assembly & audit
+        env:
+          FEATURES: ${{ inputs.x86_v4_features }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/sm-audit
+          find target -type f -name '*.s' -delete
+          # Only code generation: the runner CPU never executes these AVX-512 instructions.
+          RUSTFLAGS="-C target-cpu=x86-64-v4 ${EXTRA_RUSTFLAGS}" cargo rustc --lib --release --no-default-features --features "$FEATURES" -- --emit=asm
+          mapfile -t ASM_FILES < <(find target/release -type f -name '*.s' | sort)
+          if [ "${#ASM_FILES[@]}" -eq 0 ]; then
+            echo "::error::cargo rustc --emit=asm produced no .s file under target/release"
+            exit 1
+          fi
+          printf 'auditing %s\n' "${ASM_FILES[@]}"
+          ARGS=()
+          if [ "$CHECK_EFT" = "true" ]; then ARGS+=(--check-eft); fi
+          if [ "$FORBID_SPILLS" = "true" ]; then ARGS+=(--forbid-spills); fi
+          if [ "$FORBID_VPERM2F128" = "true" ]; then ARGS+=(--forbid-vperm2f128); fi
+          if [ "$REQUIRE_FMA" = "true" ]; then ARGS+=(--require-fma); fi
+          if [ -n "$HOT_REGEX" ]; then ARGS+=(--hot-regex "$HOT_REGEX"); fi
+          python3 .sm-org-tools/scripts/check-asm.py \
+            --asm "${ASM_FILES[@]}" \
+            --arch x86_64 \
+            "${ARGS[@]}" \
+            --json-out target/sm-audit/asm_audit_x86_64_v4.json
+
+      - name: Upload x86_64-v4 assembly audit artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: asm-audit-x86_64-v4
+          path: target/sm-audit/asm_audit_x86_64_v4.json
+
+  asm-audit-aarch64:
+    if: inputs.aarch64_features != ''
+    name: Assembly Audit (aarch64 NEON)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: SM-Acoustics/.github
+          path: .sm-org-tools
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Self-test check-asm.py
+        run: python3 .sm-org-tools/scripts/check-asm.py --self-test
+
+      - name: Emit aarch64 NEON assembly & audit
+        env:
+          FEATURES: ${{ inputs.aarch64_features }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/sm-audit
+          find target -type f -name '*.s' -delete
+          RUSTFLAGS="${EXTRA_RUSTFLAGS}" cargo rustc --lib --release --no-default-features --features "$FEATURES" -- --emit=asm
+          mapfile -t ASM_FILES < <(find target/release -type f -name '*.s' | sort)
+          if [ "${#ASM_FILES[@]}" -eq 0 ]; then
+            echo "::error::cargo rustc --emit=asm produced no .s file under target/release"
+            exit 1
+          fi
+          printf 'auditing %s\n' "${ASM_FILES[@]}"
+          ARGS=()
+          if [ "$CHECK_EFT" = "true" ]; then ARGS+=(--check-eft); fi
+          if [ "$FORBID_SPILLS" = "true" ]; then ARGS+=(--forbid-spills); fi
+          if [ "$FORBID_VEC_FNEG" = "true" ]; then ARGS+=(--forbid-vec-fneg); fi
+          if [ -n "$HOT_REGEX" ]; then ARGS+=(--hot-regex "$HOT_REGEX"); fi
+          python3 .sm-org-tools/scripts/check-asm.py \
+            --asm "${ASM_FILES[@]}" \
+            --arch aarch64 \
+            "${ARGS[@]}" \
+            --json-out target/sm-audit/asm_audit_aarch64.json
+
+      - name: Upload aarch64 assembly audit artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: asm-audit-aarch64
+          path: target/sm-audit/asm_audit_aarch64.json
 
   asm-audit-riscv:
     if: inputs.riscv_fpu_less_features != ''
@@ -89,22 +238,27 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Emit riscv32imac assembly & audit FPU-less + stack
+        env:
+          FEATURES: ${{ inputs.riscv_fpu_less_features }}
         run: |
           set -euo pipefail
           mkdir -p target/sm-audit
           find target -type f -name '*.s' -delete
-          cargo rustc --lib --release --target riscv32imac-unknown-none-elf --no-default-features --features "${{ inputs.riscv_fpu_less_features }}" -- --emit=asm
+          cargo rustc --lib --release --target riscv32imac-unknown-none-elf --no-default-features --features "$FEATURES" -- --emit=asm
           mapfile -t ASM_FILES < <(find target/riscv32imac-unknown-none-elf/release -type f -name '*.s' | sort)
           if [ "${#ASM_FILES[@]}" -eq 0 ]; then
             echo "::error::cargo rustc --emit=asm produced no .s file under target/riscv32imac-unknown-none-elf/release"
             exit 1
           fi
           printf 'auditing %s\n' "${ASM_FILES[@]}"
+          ARGS=()
+          if [ -n "$HOT_REGEX" ]; then ARGS+=(--hot-regex "$HOT_REGEX"); fi
           python3 .sm-org-tools/scripts/check-asm.py \
             --asm "${ASM_FILES[@]}" \
             --arch riscv \
             --forbid-softfloat \
             --max-stack ${{ inputs.max_stack_bytes }} \
+            "${ARGS[@]}" \
             --json-out target/sm-audit/asm_audit_riscv32imac.json
 
       - name: Upload riscv32imac assembly audit artifact
@@ -113,3 +267,50 @@ jobs:
         with:
           name: asm-audit-riscv32imac
           path: target/sm-audit/asm_audit_riscv32imac.json
+
+  asm-audit-thumb:
+    if: inputs.thumb_fpu_less_features != ''
+    name: Assembly Audit (thumbv6m Cortex-M0 FPU-less)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: SM-Acoustics/.github
+          path: .sm-org-tools
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv6m-none-eabi
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Emit thumbv6m assembly & audit FPU-less + stack
+        env:
+          FEATURES: ${{ inputs.thumb_fpu_less_features }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/sm-audit
+          find target -type f -name '*.s' -delete
+          cargo rustc --lib --release --target thumbv6m-none-eabi --no-default-features --features "$FEATURES" -- --emit=asm
+          mapfile -t ASM_FILES < <(find target/thumbv6m-none-eabi/release -type f -name '*.s' | sort)
+          if [ "${#ASM_FILES[@]}" -eq 0 ]; then
+            echo "::error::cargo rustc --emit=asm produced no .s file under target/thumbv6m-none-eabi/release"
+            exit 1
+          fi
+          printf 'auditing %s\n' "${ASM_FILES[@]}"
+          ARGS=()
+          if [ -n "$HOT_REGEX" ]; then ARGS+=(--hot-regex "$HOT_REGEX"); fi
+          python3 .sm-org-tools/scripts/check-asm.py \
+            --asm "${ASM_FILES[@]}" \
+            --arch thumb \
+            --forbid-softfloat \
+            --max-stack ${{ inputs.max_stack_bytes }} \
+            "${ARGS[@]}" \
+            --json-out target/sm-audit/asm_audit_thumbv6m.json
+
+      - name: Upload thumbv6m assembly audit artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: asm-audit-thumbv6m
+          path: target/sm-audit/asm_audit_thumbv6m.json

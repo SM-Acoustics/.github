@@ -18,6 +18,14 @@ on:
         description: "Optional harness=false GlobalAlloc test name (e.g. no_alloc_rt)"
         type: string
         default: ""
+      bmoa_test_name:
+        description: "Oracle test run in the 4-profile BMOA <B, M, O> matrix (e.g. double64_oracle); empty skips it"
+        type: string
+        default: ""
+      oracle_residuals_path:
+        description: "Path the oracle test writes its residual JSON to (SM_ORACLE_RESIDUALS_OUT); empty skips it"
+        type: string
+        default: ""
 
 jobs:
   test-matrix:
@@ -80,9 +88,111 @@ jobs:
         if: inputs.no_alloc_test_name != ''
         run: cargo test --release --all-features --test ${{ inputs.no_alloc_test_name }}
 
+      - name: Oracle residuals (debug, SM_ORACLE_RESIDUALS_OUT)
+        if: inputs.oracle_residuals_path != ''
+        shell: bash
+        env:
+          SM_ORACLE_RESIDUALS_OUT: ${{ inputs.oracle_residuals_path }}
+          SM_BMOA_PROFILE: debug-${{ matrix.os }}
+        run: |
+          set -euo pipefail
+          rm -f "$SM_ORACLE_RESIDUALS_OUT"
+          cargo test --all-features
+          # A green run that wrote no residuals would be a vacuous pass.
+          if [ ! -s "$SM_ORACLE_RESIDUALS_OUT" ]; then
+            echo "::error::no oracle test wrote $SM_ORACLE_RESIDUALS_OUT"
+            exit 1
+          fi
+          python3 -c "import json, sys; json.load(open(sys.argv[1], encoding='utf-8'))" "$SM_ORACLE_RESIDUALS_OUT"
+
+      - name: Upload oracle residuals artifact
+        if: always() && inputs.oracle_residuals_path != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: oracle-residuals-${{ matrix.os }}
+          path: ${{ inputs.oracle_residuals_path }}
+
       - name: Upload CI verification evidence artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: test-evidence-${{ matrix.os }}
           path: target/sm-audit/test_evidence_${{ matrix.os }}.txt
+
+  bmoa-matrix:
+    if: inputs.bmoa_test_name != ''
+    name: BMOA differential oracle matrix (4 profiles)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run the oracle test under each <B, M, O> profile
+        env:
+          BMOA_TEST: ${{ inputs.bmoa_test_name }}
+        run: |
+          set -euo pipefail
+          OUT=target/sm-audit/bmoa
+          rm -rf "$OUT" && mkdir -p "$OUT"
+          # profile | RUSTFLAGS | cargo test arguments (the mechanism M of each record)
+          PROFILES=(
+            "debug||--all-features"
+            "release||--release --all-features"
+            "release-x86-64-v3|-C target-cpu=x86-64-v3|--release --all-features"
+            "release-double64-fma-std||--release --no-default-features --features double64,fma,std"
+          )
+          for entry in "${PROFILES[@]}"; do
+            IFS='|' read -r profile flags args <<< "$entry"
+            echo "::group::BMOA profile $profile: RUSTFLAGS='$flags' cargo test $args --test $BMOA_TEST"
+            # shellcheck disable=SC2086 # $args is a word list by construction
+            RUSTFLAGS="$flags" SM_BMOA_PROFILE="$profile" \
+              SM_ORACLE_RESIDUALS_OUT="$OUT/${profile}_oracle_residuals.json" \
+              cargo test $args --test "$BMOA_TEST"
+            echo "::endgroup::"
+            if [ ! -s "$OUT/${profile}_oracle_residuals.json" ]; then
+              echo "::error::profile $profile wrote no $OUT/${profile}_oracle_residuals.json"
+              exit 1
+            fi
+          done
+
+      - name: Attribute outcomes against the debug baseline
+        run: |
+          python3 - << 'EOF'
+          import json, pathlib
+          out = pathlib.Path("target/sm-audit/bmoa")
+          names = ["debug", "release", "release-x86-64-v3", "release-double64-fma-std"]
+          runs = {n: json.loads((out / f"{n}_oracle_residuals.json").read_text(encoding="utf-8")) for n in names}
+          base = runs["debug"]["max_residuals"]
+          records = []
+          for n in names:
+              outcome = {}
+              for family, value in runs[n]["max_residuals"].items():
+                  ref = base.get(family)
+                  # O is judged against the high-precision oracle residual, never the raw bit delta.
+                  if value is None:
+                      outcome[family] = "NOT_RUN"
+                  elif ref is None:
+                      outcome[family] = "unknown"
+                  else:
+                      outcome[family] = ("neutral" if value == ref
+                                         else "improvement" if value < ref else "degradation")
+              records.append({
+                  "B": "mpmath high-precision oracle; strict baseline profile 'debug'",
+                  "M": n,
+                  "O": outcome,
+                  "max_residuals": runs[n]["max_residuals"],
+                  "status": runs[n]["status"],
+              })
+          (out / "bmoa_matrix.json").write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(records, indent=2))
+          EOF
+
+      - name: Upload BMOA artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bmoa-oracle-residuals
+          path: target/sm-audit/bmoa/*.json
