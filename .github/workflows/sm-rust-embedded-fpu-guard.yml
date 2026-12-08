@@ -1,0 +1,83 @@
+# SPDX-FileCopyrightText: 2026 Salatiel Mangabeira Barbosa (SM Acoustics)
+# SPDX-License-Identifier: MPL-2.0
+
+name: SM-ENG-006 Embedded no_std & FPU-Less Guard
+
+on:
+  workflow_call:
+    inputs:
+      fpu_less_features:
+        description: "JSON array of feature strings that must remain strictly FPU-free (0 fearless_simd/libm)"
+        type: string
+        default: '["q31", "q15"]'
+      fpu_features:
+        description: "Feature string checked on FPU-capable bare-metal targets"
+        type: string
+        default: "f32"
+      check_tree_isolation:
+        description: "Assert cargo tree for fpu_less_features has zero fearless_simd/libm dependencies"
+        type: boolean
+        default: true
+
+jobs:
+  no-std-matrix:
+    name: no_std (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-unknown-none
+            has_fpu: true
+          - target: riscv32imac-unknown-none-elf
+            has_fpu: false
+          - target: riscv32imafc-unknown-none-elf
+            has_fpu: true
+          - target: thumbv6m-none-eabi
+            has_fpu: false
+          - target: thumbv7em-none-eabihf
+            has_fpu: true
+          - target: wasm32-unknown-unknown
+            has_fpu: true
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check --no-default-features
+        run: cargo check --lib --no-default-features --target ${{ matrix.target }}
+
+      - name: Check FPU-less feature sets & tree isolation
+        run: |
+          set -e
+          python3 - << 'EOF'
+          import json, subprocess
+          target = "${{ matrix.target }}"
+          check_iso = "${{ inputs.check_tree_isolation }}" == "true"
+          for feat in json.loads('''${{ inputs.fpu_less_features }}'''):
+              feat = feat.strip()
+              if not feat:
+                  continue
+              cmd = ["cargo", "check", "--lib", "--no-default-features", "--features", feat, "--target", target]
+              print("::group::" + " ".join(cmd), flush=True)
+              subprocess.check_call(cmd)
+              if check_iso:
+                  tree = subprocess.check_output(
+                      ["cargo", "tree", "--no-default-features", "--features", feat, "--target", target],
+                      text=True,
+                  )
+                  for banned in ("fearless_simd", "libm"):
+                      if banned in tree:
+                          raise SystemExit(f"FPU-less isolation violation: '{banned}' found in --features {feat} ({target})")
+              print("::endgroup::", flush=True)
+          EOF
+
+      - name: Check FPU feature set on FPU-capable targets
+        if: matrix.has_fpu && inputs.fpu_features != ''
+        run: cargo check --lib --no-default-features --features "${{ inputs.fpu_features }}" --target ${{ matrix.target }}

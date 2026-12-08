@@ -1,0 +1,75 @@
+# SPDX-FileCopyrightText: 2026 Salatiel Mangabeira Barbosa (SM Acoustics)
+# SPDX-License-Identifier: MPL-2.0
+
+name: SM-ENG-006 Feature Matrix & MSRV
+
+on:
+  workflow_call:
+    inputs:
+      msrv:
+        description: "Minimum Supported Rust Version"
+        type: string
+        default: "1.89.0"
+      feature_sets:
+        description: "JSON array of feature strings to clippy-check under --no-default-features"
+        type: string
+        default: '["", "f32"]'
+      check_docs:
+        description: "Verify RUSTDOCFLAGS=-D warnings cargo doc --no-deps --all-features"
+        type: boolean
+        default: true
+
+jobs:
+  feature-matrix:
+    name: Clippy Matrix & Docs
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy across isolated feature sets
+        run: |
+          set -e
+          python3 - << 'EOF'
+          import json, subprocess
+          sets = json.loads('''${{ inputs.feature_sets }}''')
+          for fs in sets:
+              cmd = ["cargo", "clippy", "--lib", "--no-default-features"]
+              if fs.strip():
+                  cmd += ["--features", fs.strip()]
+              cmd += ["--", "-D", "warnings"]
+              print("::group::" + " ".join(cmd), flush=True)
+              subprocess.check_call(cmd)
+              print("::endgroup::", flush=True)
+          EOF
+
+      - name: Clippy all-targets all-features
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Rustdoc zero-warning check
+        if: inputs.check_docs
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps --all-features
+
+  msrv:
+    name: MSRV (${{ inputs.msrv }})
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ inputs.msrv }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check MSRV compatibility (all-features)
+        run: cargo check --all-targets --all-features
