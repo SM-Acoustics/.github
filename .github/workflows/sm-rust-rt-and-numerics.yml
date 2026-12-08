@@ -1,0 +1,59 @@
+# SPDX-FileCopyrightText: 2026 Salatiel Mangabeira Barbosa (SM Acoustics)
+# SPDX-License-Identifier: MPL-2.0
+
+name: SM-ENG-006 RT & Numerics Matrix
+
+on:
+  workflow_call:
+    inputs:
+      test_feature_sets:
+        description: "JSON array of feature strings to test in debug mode (overflow-checks=on)"
+        type: string
+        default: '["--all-features"]'
+      run_release_overflow_checks:
+        description: "Also run cargo test --release --all-features with -C overflow-checks=on"
+        type: boolean
+        default: true
+      no_alloc_test_name:
+        description: "Optional harness=false GlobalAlloc test name (e.g. no_alloc_rt)"
+        type: string
+        default: ""
+
+jobs:
+  test-matrix:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Debug test suite (overflow-checks=on)
+        shell: bash
+        run: |
+          set -e
+          python3 - << 'EOF'
+          import json, shlex, subprocess
+          sets = json.loads('''${{ inputs.test_feature_sets }}''')
+          for flags in sets:
+              cmd = ["cargo", "test"] + shlex.split(flags)
+              print("::group::" + " ".join(cmd), flush=True)
+              subprocess.check_call(cmd)
+              print("::endgroup::", flush=True)
+          EOF
+
+      - name: Release test suite with overflow-checks=on
+        if: inputs.run_release_overflow_checks && matrix.os == 'ubuntu-latest'
+        env:
+          RUSTFLAGS: "-C overflow-checks=on"
+        run: cargo test --release --all-features
+
+      - name: Zero-allocation real-time harness
+        if: inputs.no_alloc_test_name != ''
+        run: cargo test --release --all-features --test ${{ inputs.no_alloc_test_name }}

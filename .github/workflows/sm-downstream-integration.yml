@@ -1,0 +1,58 @@
+# SPDX-FileCopyrightText: 2026 Salatiel Mangabeira Barbosa (SM Acoustics)
+# SPDX-License-Identifier: MPL-2.0
+
+name: SM-ENG-006 Downstream Contract Verification
+
+on:
+  workflow_call:
+    inputs:
+      downstream_repo:
+        description: "Downstream repository in owner/repo format (e.g. SM-Acoustics/rtwin)"
+        type: string
+        required: true
+      downstream_ref:
+        description: "Branch or ref of downstream repo to test against"
+        type: string
+        default: "main"
+      patch_source_url:
+        description: "Git source URL to patch in downstream Cargo.toml (e.g. https://github.com/SM-Acoustics/rtcore-dsp)"
+        type: string
+        required: true
+      crate_name:
+        description: "Crate name to override via [patch] (e.g. rtcore-dsp)"
+        type: string
+        required: true
+      test_args:
+        description: "Arguments passed to cargo test in downstream repo"
+        type: string
+        default: "--all-features"
+
+jobs:
+  downstream:
+    name: Downstream (${{ inputs.downstream_repo }})
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout upstream PR
+        uses: actions/checkout@v4
+        with:
+          path: upstream
+
+      - name: Checkout downstream consumer
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.downstream_repo }}
+          ref: ${{ inputs.downstream_ref }}
+          path: downstream
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Patch downstream to use upstream PR and run debug tests (overflow-checks=on)
+        working-directory: downstream
+        run: |
+          set -e
+          cat << EOF >> Cargo.toml
+
+          [patch."${{ inputs.patch_source_url }}"]
+          ${{ inputs.crate_name }} = { path = "../upstream" }
+          EOF
+          cargo test ${{ inputs.test_args }}

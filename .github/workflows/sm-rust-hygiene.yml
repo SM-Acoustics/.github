@@ -1,0 +1,53 @@
+# SPDX-FileCopyrightText: 2026 Salatiel Mangabeira Barbosa (SM Acoustics)
+# SPDX-License-Identifier: MPL-2.0
+
+name: SM-ENG-006 Hygiene & Governance
+
+on:
+  workflow_call:
+    inputs:
+      check_layering:
+        description: "Run scripts/check-layering.py if present"
+        type: boolean
+        default: true
+      check_duplicate_crates:
+        description: "Space-separated crate names that must not appear duplicated in cargo tree -d"
+        type: string
+        default: "rtcore-dsp fearless_simd"
+
+jobs:
+  hygiene:
+    name: Hygiene, Guard & Formatting
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Institutional agentic guard
+        if: hashFiles('scripts/agentic_guard.py') != ''
+        run: |
+          python3 scripts/agentic_guard.py --self-test
+          python3 scripts/agentic_guard.py --check-all
+
+      - name: Layering boundary check
+        if: inputs.check_layering && hashFiles('scripts/check-layering.py') != ''
+        run: python3 scripts/check-layering.py
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Dependency deduplication check
+        if: inputs.check_duplicate_crates != ''
+        run: |
+          set -e
+          DUP=$(cargo tree --all-features -d || true)
+          echo "$DUP"
+          for crate in ${{ inputs.check_duplicate_crates }}; do
+            if echo "$DUP" | grep -qE "^${crate} v"; then
+              echo "::error::Duplicate version of ${crate} detected in dependency graph!"
+              exit 1
+            fi
+          done
